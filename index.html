@@ -10,7 +10,7 @@
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/photoswipe@5.4.4/dist/photoswipe.css">
 <style>
 .title{font-family:"华文楷体",STKaiti,KaiTi,serif}
-.card-img-top{object-fit:fill}
+.card-img-top{object-fit:cover;width:100%;height:100%}
 @media (max-width:576px){
  .images{--bs-gutter-x:.5rem;--bs-gutter-y:.5rem}
  .images .card-body{font-size:smaller;padding:.5rem}
@@ -21,7 +21,7 @@
 #profile .panel{background:#f5f6f8;border-radius:6px}
 #profile dt{font-weight:700}
 #profile dd{margin:0}
-#profile .shot{object-fit:cover;cursor:pointer}
+#profile .shot{object-fit:cover;cursor:pointer;width:100%;height:100%}
 .btn-message{background:#d9272e;color:#fff;font-weight:700}
 .btn-message:hover,.btn-message:focus{background:#b81f25;color:#fff}
 .glow{position:relative;isolation:isolate;border:0;border-radius:50px}
@@ -75,7 +75,9 @@ const supabaseClient = supabase.createClient(window.SUPABASE_URL, window.SUPABAS
 /* ===== PHOTOS ===== */
 const IMAGE_FOLDER = 'images/';
 const EXTENSIONS = ['.jpeg', '.jpg', '.png', '.webp'];
-const TOTAL = 4698, PAGE = 36;
+const SCAN_MAX = 50000;          // upper bound for probing
+const SCAN_BATCH = 200;          // how many indices to probe per tick
+const PAGE = 36;
 const CUSTOM = {};
 const AGES = {};
 
@@ -91,23 +93,40 @@ const hash = (a, b) => {
   return (x ^ (x >>> 16)) >>> 0;
 };
 const cache = new Map();
-function photo(n) {
-  if (cache.has(n)) return cache.get(n);
+function photo(n, src) {
+  if (cache.has(n)) { if (src && !cache.get(n).src) cache.get(n).src = src; return cache.get(n); }
   const k = (n * 3001) % 8000, g = k % 200;
   const name = `${SURNAMES[Math.floor(k / 200)]} ${GIVEN_A[Math.floor(g / 10)]}${GIVEN_B[g % 10]}`;
   const age = Math.min(40, Math.max(18, AGES[n] || 18 + hash(n, 1) % 23));
-  const d = new Date(END - (n - 1) * (END - START) / TOTAL);
+  const d = new Date(END - (n - 1) * (END - START) / 1000);
   const p = {
     id: String(n), n, age, name,
     title: `${name} (${age})`,
     date: `${d.getUTCFullYear()}/${d.getUTCMonth() + 1}/${d.getUTCDate()} ${pad(hash(n, 2) % 24)}:${pad(hash(n, 3) % 60)}:00`,
-    src: CUSTOM[n] || IMAGE_FOLDER + n + EXTENSIONS[0],
+    src: src || CUSTOM[n] || IMAGE_FOLDER + n + EXTENSIONS[0],
     width: 1080, height: 1440
   };
   cache.set(n, p);
   return p;
 }
 
+/* Probe which file extension exists for a given index. Resolves to a URL or null. */
+function probeImage(n) {
+  return new Promise(resolve => {
+    let i = 0;
+    const tryNext = () => {
+      if (i >= EXTENSIONS.length) return resolve(null);
+      const url = IMAGE_FOLDER + n + EXTENSIONS[i++];
+      const img = new Image();
+      img.onload = () => resolve(url);
+      img.onerror = tryNext;
+      img.src = url;
+    };
+    tryNext();
+  });
+}
+
+/* Load an image; on failure try other extensions, then call fallback. */
 function load(img, p, fallback) {
   let i = 0;
   img.onerror = () => {
@@ -144,9 +163,61 @@ function details(p) {
 const ROWS = [['Based in'],['Gender','Age'],['Body Type','Height','Ethnicity','Cup Size','Hair Colour'],['Shoe Size','Eye Colour'],['Languages']];
 
 const shuffle = a => { for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
-const order = shuffle(Array.from({length: TOTAL}, (_, i) => i + 1));
+
+/* ===== Dynamic discovery ===== */
 const list = document.getElementById('list');
-let page = 0;
+const discovered = [];            // ordered list of {n, src}
+const seenIdx = new Set();
+let scanCursor = 1;               // next index to probe
+let scanning = false;
+let scanDone = false;
+let renderCursor = 0;             // next discovered item to render
+
+function enqueue(n, src) {
+  if (seenIdx.has(n)) return;
+  seenIdx.add(n);
+  discovered.push({ n, src });
+}
+
+function renderSome() {
+  while (renderCursor < discovered.length) {
+    const { n, src } = discovered[renderCursor++];
+    const p = photo(n, src);
+    list.appendChild(card(p));
+  }
+}
+
+function loadMore() {
+  if (renderCursor < discovered.length) { renderSome(); return; }
+  if (scanDone) return;
+  if (!scanning) scanBatch();
+}
+
+async function scanBatch() {
+  scanning = true;
+  const start = scanCursor;
+  const end = Math.min(SCAN_MAX, scanCursor + SCAN_BATCH);
+  const tasks = [];
+  for (let n = start; n <= end; n++) tasks.push(probeImage(n));
+  const results = await Promise.all(tasks);
+  for (let i = 0; i < results.length; i++) {
+    if (results[i]) enqueue(start + i, results[i]);
+  }
+  scanCursor = end + 1;
+  if (scanCursor > SCAN_MAX) scanDone = true;
+  renderSome();
+  scanning = false;
+  if (discovered.length === 0 && !scanDone) scanBatch();
+}
+
+/* Randomize display order of discovered items (shuffle once enough exist) */
+function finalizeOrder() {
+  // Shuffle discovered order so photos appear random
+  shuffle(discovered);
+  renderCursor = 0;
+  list.innerHTML = '';
+  renderSome();
+}
 
 function card(p) {
   const col = document.createElement('div');
@@ -159,11 +230,9 @@ function card(p) {
   return col;
 }
 
-function loadPage() {
-  order.slice(page * PAGE, ++page * PAGE).forEach(n => list.appendChild(card(photo(n))));
-}
+/* Infinite scroll */
 addEventListener('scroll', () => {
-  if (profile.hidden && pay.hidden && innerHeight + scrollY >= document.body.scrollHeight - 100) loadPage();
+  if (profile.hidden && pay.hidden && innerHeight + scrollY >= document.body.scrollHeight - 100) loadMore();
 }, { passive: true });
 
 const profile = document.getElementById('profile');
@@ -210,7 +279,7 @@ function showProfile(p) {
 function route() {
   if (lightbox.pswp) lightbox.pswp.close();
   const n = Number(location.hash.slice(1));
-  const open = Number.isInteger(n) && n >= 1 && n <= TOTAL;
+  const open = Number.isInteger(n) && n >= 1 && n <= SCAN_MAX && seenIdx.has(n);
   if (open && galleryId !== String(n)) { showProfile(photo(n)); profile.scrollTop = 0; }
   if (!open) galleryId = '';
   profile.hidden = !open;
@@ -348,7 +417,6 @@ function openPayment(p) {
 
   pay.querySelector('#payform').addEventListener('input', payInput);
 
-  // SEND TO SUPABASE
   pay.querySelector('#payform').onsubmit = async e => {
     e.preventDefault();
     const bad = Object.keys(rules).filter(id => !payCheck(id));
@@ -389,7 +457,32 @@ function closePayment() {
 }
 
 lightbox.init();
-loadPage();
+
+/* Kick off discovery */
+(async function init() {
+  // Probe first batch so the page has content immediately
+  await scanBatch();
+  // Then keep scanning in background until we've found enough to fill a page,
+  // then let scroll-driven loadMore() pull in the rest.
+  (async function backgroundScan() {
+    while (!scanDone && discovered.length < PAGE) {
+      await scanBatch();
+    }
+    // Once we have a full page, shuffle the order and re-render
+    if (discovered.length >= PAGE) {
+      finalizeOrder();
+    }
+    // Continue scanning quietly in the background, appending new finds
+    while (!scanDone) {
+      await scanBatch();
+      if (discovered.length > renderCursor) {
+        // Just append new items; keep existing rendered cards stable
+        renderSome();
+      }
+    }
+  })();
+})();
+
 route();
 </script>
 </body>
