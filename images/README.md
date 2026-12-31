@@ -1,1 +1,0 @@
-Blazing Girls Magazine
